@@ -46,6 +46,7 @@ import java.util.function.IntPredicate;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -59,9 +60,6 @@ public class IoUringPollCancellationTest {
     private static final int POLL_OUT_SCHEDULED = 1 << 2;
     private static final int POLL_RDHUP_SCHEDULED = 1 << 3;
     private static final int READ_SCHEDULED = 1 << 5;
-    // From poll.h, the same on all Linux architectures. Native has no constants for them.
-    private static final int POLLERR = 0x008;
-    private static final int POLLHUP = 0x010;
 
     private IoEventLoopGroup group;
     private ServerSocket server;
@@ -241,7 +239,7 @@ public class IoUringPollCancellationTest {
             assertArmed(channel, POLL_IN_SCHEDULED | POLL_RDHUP_SCHEDULED);
 
             int state = onEventLoop(channel, () -> {
-                complete(channel, pollInId, POLLERR | POLLHUP, 0);
+                complete(channel, pollInId, Native.POLLERR | Native.POLLHUP, 0);
                 return ioState(channel);
             });
             assertThat(state & (POLL_IN_SCHEDULED | POLL_RDHUP_SCHEDULED)).as("polls armed")
@@ -262,7 +260,7 @@ public class IoUringPollCancellationTest {
             long pollOutId = armPollOutOnFullSocket(channel, accepted);
 
             int state = onEventLoop(channel, () -> {
-                complete(channel, pollOutId, POLLERR | POLLHUP, 0);
+                complete(channel, pollOutId, Native.POLLERR | Native.POLLHUP, 0);
                 return ioState(channel);
             });
             assertThat(state & (POLL_IN_SCHEDULED | POLL_OUT_SCHEDULED | POLL_RDHUP_SCHEDULED)).as("polls armed")
@@ -271,6 +269,28 @@ public class IoUringPollCancellationTest {
             submitCancel(channel, pollOutId);
             assertThat(channel.close().await(10, SECONDS)).isTrue();
             assertEof(accepted);
+        }
+    }
+
+    @Test
+    @Timeout(value = 1, unit = TimeUnit.MINUTES)
+    public void pollHupWithoutPollRdHupDetectsCloseWithoutRead() throws Exception {
+        Channel channel = connect(false);
+        try (Socket peer = server.accept()) {
+            awaitArmed(channel, POLL_RDHUP_SCHEDULED);
+            long pollId = onEventLoop(channel, () -> field("pollRdhupId").getLong(channel));
+            try {
+                onEventLoop(channel, () -> {
+                    complete(channel, pollId, Native.POLLHUP, 0);
+                    assertTrue(rdHupReceived(channel));
+                    return null;
+                });
+            } finally {
+                // The simulated completion left the original poll armed in the kernel.
+                submitCancel(channel, pollId);
+            }
+            peer.shutdownOutput();
+            assertTrue(channel.closeFuture().await(10, SECONDS));
         }
     }
 

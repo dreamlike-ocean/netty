@@ -71,6 +71,8 @@ final class NativeStaticallyReferencedJniMethods {
     static native int enobufs();
     static native int pollin();
     static native int pollout();
+    static native int pollerr();
+    static native int pollhup();
     static native int pollrdhup();
     static native int ioringEnterGetevents();
     static native int iosqeAsync();

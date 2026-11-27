@@ -645,6 +645,10 @@ abstract class AbstractIoUringChannel extends AbstractChannel implements UnixCha
             // not always that poll's own event: it can be an error, such as -ECANCELED, or carry POLLRDHUP, which the
             // kernel reports with any poll. Read as a mask, it would complete other polls that are still armed, and
             // those would then never be cancelled.
+            // Linux v5.10 adds POLLERR and POLLHUP to the requested POLL_ADD mask.
+            // also added POLLNVAL and POLLRDHUP. Kernels with commit 74c1f1048e44 add POLLRDHUP implicitly only
+            // for read polls. A positive CQE result contains only the events reported from this mask.
+            // See https://man7.org/linux/man-pages/man2/poll.2.html for the event definitions.
             if ((ioState & POLL_IN_SCHEDULED) != 0 && data == POLL_IN_DATA) {
                 pollIn(res, flags, data);
             } else if ((ioState & POLL_OUT_SCHEDULED) != 0 && data == POLL_OUT_DATA) {
@@ -971,14 +975,22 @@ abstract class AbstractIoUringChannel extends AbstractChannel implements UnixCha
          * Called once POLLRDHUP event is ready to be processed
          */
         private void pollRdHup(int res) {
+            boolean cancelRequested = pollRdhupId == 0;
             ioState &= ~POLL_RDHUP_SCHEDULED;
             pollRdhupId = 0;
             // Only a positive result is a mask of events. This is the same check as for a POLLRDHUP that another poll
             // reported, and it skips -ECANCELED and any other error.
+            // The poll can also complete with POLLERR alone.
             if (res <= 0) {
                 return;
             }
-            handleRdHup();
+            // A full hangup also requires draining the input, even when the poll did not report POLLRDHUP.
+            if ((res & (Native.POLLRDHUP | Native.POLLHUP)) != 0) {
+                handleRdHup();
+            } else if (res == Native.POLLERR && !cancelRequested) {
+                // A TCP retransmission timeout can report the error before the socket shuts down.
+                schedulePollRdHup();
+            }
         }
 
         /**
@@ -1010,6 +1022,9 @@ abstract class AbstractIoUringChannel extends AbstractChannel implements UnixCha
                 return;
             }
             if (!readPending) {
+                if (res <= 0 || (res & Native.POLLIN) == 0) {
+                    return;
+                }
                 // We received the POLLIN but the user is not interested yet in reading, just mark socketHasMoreData
                 // as true so we will trigger a read directly once the user calls read()
                 socketHasMoreData = true;

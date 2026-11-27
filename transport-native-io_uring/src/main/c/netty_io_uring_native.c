@@ -750,6 +750,14 @@ static jint netty_io_uring_pollout(JNIEnv* env, jclass clazz) {
     return POLLOUT;
 }
 
+static jint netty_io_uring_pollerr(JNIEnv* env, jclass clazz) {
+    return POLLERR;
+}
+
+static jint netty_io_uring_pollhup(JNIEnv* env, jclass clazz) {
+    return POLLHUP;
+}
+
 static jint netty_io_uring_pollrdhup(JNIEnv* env, jclass clazz) {
     return POLLRDHUP;
 }
@@ -875,6 +883,8 @@ static const JNINativeMethod statically_referenced_fixed_method_table[] = {
   { "enobufs", "()I", (void*) netty_io_uring_enobufs},
   { "pollin", "()I", (void *) netty_io_uring_pollin },
   { "pollout", "()I", (void *) netty_io_uring_pollout },
+  { "pollerr", "()I", (void *) netty_io_uring_pollerr },
+  { "pollhup", "()I", (void *) netty_io_uring_pollhup },
   { "pollrdhup", "()I", (void *) netty_io_uring_pollrdhup },
   { "ioringEnterGetevents", "()I", (void *) netty_io_uring_ioringEnterGetevents },
   { "iosqeAsync", "()I", (void *) netty_io_uring_iosqeAsync },
