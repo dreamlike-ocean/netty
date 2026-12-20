@@ -21,6 +21,8 @@ import io.netty.channel.IoHandlerContext;
 import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.IoRegistration;
 import io.netty.channel.ManualIoEventLoop;
+import io.netty.channel.unix.FileDescriptor;
+import io.netty.util.concurrent.ImmediateEventExecutor;
 import io.netty.util.concurrent.ThreadAwareExecutor;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -32,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -239,6 +242,52 @@ public class IoUringIoHandlerTest {
             handler.wakeup();
             handler.destroy();
             assertFalse(handler.isEventFdReadPending());
+        }
+    }
+
+    @Test
+    @Timeout(value = 1, unit = TimeUnit.MINUTES)
+    public void destroyWaitsForFinalDrain() throws Exception {
+        IoHandler handler = IoUringIoHandler.newFactory(4).newHandler(ImmediateEventExecutor.INSTANCE);
+        handler.initialize();
+        FileDescriptor first = Native.newBlockingEventFd();
+        FileDescriptor second = Native.newBlockingEventFd();
+        final short secondPollOut = 1;
+        AtomicBoolean unregistered = new AtomicBoolean();
+        try {
+            IoRegistration registration = handler.register(new IoUringIoHandle() {
+                @Override
+                public void handle(IoRegistration registration, IoEvent event) {
+                    IoUringIoEvent completion = (IoUringIoEvent) event;
+                    assertThat(completion.res()).isPositive();
+                    if (completion.userData() == secondPollOut) {
+                        // Release the final drain only after processing a completion following the first drain.
+                        Native.eventFdWrite(second.intValue(), 1);
+                    }
+                }
+
+                @Override
+                public void close() { }
+
+                @Override
+                public void unregistered() {
+                    unregistered.set(true);
+                }
+            });
+            // POLLOUT is ready immediately, so prepareToDestroy() returns with POLLIN and its drain still pending.
+            registration.submit(IoUringIoOps.newPollAdd(first.intValue(), (byte) 0, Native.POLLIN, 0, (short) 0));
+            registration.submit(IoUringIoOps.newPollAdd(first.intValue(), (byte) 0, Native.POLLOUT, 0, (short) 0));
+            handler.prepareToDestroy();
+
+            registration.submit(IoUringIoOps.newPollAdd(second.intValue(), (byte) 0, Native.POLLIN, 0, (short) 0));
+            registration.submit(IoUringIoOps.newPollAdd(second.intValue(), (byte) 0, Native.POLLOUT, 0, secondPollOut));
+            registration.cancel();
+            Native.eventFdWrite(first.intValue(), 1);
+            handler.destroy();
+            assertThat(unregistered.get()).isTrue();
+        } finally {
+            first.close();
+            second.close();
         }
     }
 

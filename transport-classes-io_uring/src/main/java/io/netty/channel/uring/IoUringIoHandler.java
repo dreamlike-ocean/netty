@@ -70,6 +70,7 @@ public final class IoUringIoHandler implements IoHandler {
     private long eventfdReadSubmitted;
     private boolean eventFdClosing;
     private volatile boolean shuttingDown;
+    private int pendingDrains;
     private boolean closeCompleted;
     private final PendingOpMap pendingOps;
     private int nextRegistrationId = 1;
@@ -282,6 +283,7 @@ public final class IoUringIoHandler implements IoHandler {
                 return false;
             }
             if (udata == RINGFD_TOKEN) {
+                pendingDrains--;
                 return false;
             }
             if (udata >= 0) {
@@ -403,6 +405,7 @@ public final class IoUringIoHandler implements IoHandler {
 
         // Ensure all previously submitted IOs get to complete before tearing down everything.
         submissionQueue.addNop((byte) Native.IOSQE_IO_DRAIN, RINGFD_TOKEN);
+        pendingDrains++;
 
         // Submit everything and wait until we could drain i.
         submissionQueue.submitAndGet();
@@ -420,11 +423,16 @@ public final class IoUringIoHandler implements IoHandler {
         SubmissionQueue submissionQueue = ringBuffer.ioUringSubmissionQueue();
         CompletionQueue completionQueue = ringBuffer.ioUringCompletionQueue();
         drainEventFd();
-        // Try to drain all the IO from the queue first...
+        // A drain from prepareToDestroy() may still be pending. Wait for all drains with a single timeout.
         submissionQueue.addNop((byte) Native.IOSQE_IO_DRAIN, RINGFD_TOKEN);
-        // ... but only wait for 200 milliseconds on this
-        submitAndWaitWithTimeout(submissionQueue, TimeUnit.MILLISECONDS.toNanos(200));
-        completionQueue.process(completionCallback);
+        pendingDrains++;
+        long remainingNanos = TimeUnit.MILLISECONDS.toNanos(200);
+        long deadline = System.nanoTime() + remainingNanos;
+        do {
+            submitAndWaitWithTimeout(submissionQueue, remainingNanos);
+            completionQueue.process(completionCallback);
+            remainingNanos = deadline - System.nanoTime();
+        } while (pendingDrains != 0 && remainingNanos > 0);
         for (IoUringBufferRing ioUringBufferRing : registeredIoUringBufferRing.values()) {
             ioUringBufferRing.close();
         }
