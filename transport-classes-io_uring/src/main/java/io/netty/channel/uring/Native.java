@@ -257,6 +257,7 @@ final class Native {
 
     static final int IORING_FEAT_NODROP = 1 << 1;
     static final int IORING_FEAT_SUBMIT_STABLE = 1 << 2;
+    static final int IORING_FEAT_EXT_ARG = 1 << 8;
     static final int IORING_FEAT_RECVSEND_BUNDLE = 1 << 14;
     static final int IORING_FEAT_NO_IOWAIT = 1 << 17;
 
@@ -637,6 +638,8 @@ final class Native {
     static native int ioUringUnRegisterBufRing(int ringFd, long ioUringBufRingAddr, int entries, short bufferGroupId);
     static native int ioUringBufRingSize(int entries);
     static native int ioUringEnter(int ringFd, int toSubmit, int minComplete, int flags);
+
+    static native int ioUringEnterWithTimeout(int ringFd, int toSubmit, int minComplete, int flags, long timeoutNanos);
 
     static native void eventFdWrite(int fd, long value);
 

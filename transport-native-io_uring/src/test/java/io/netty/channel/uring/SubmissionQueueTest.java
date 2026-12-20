@@ -15,6 +15,7 @@
  */
 package io.netty.channel.uring;
 
+import io.netty.channel.unix.FileDescriptor;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIf;
@@ -40,6 +41,89 @@ public class SubmissionQueueTest {
     @BeforeAll
     public static void loadJNI() {
         assumeTrue(IoUring.isAvailable());
+    }
+
+    @Test
+    public void onlyStandaloneTimeoutUsesCompletionCount() {
+        ByteBuffer sqes = ByteBuffer.allocateDirect(2 * SubmissionQueue.SQE_SIZE).order(ByteOrder.nativeOrder());
+        ByteBuffer head = ByteBuffer.allocateDirect(Integer.BYTES);
+        ByteBuffer tail = ByteBuffer.allocateDirect(Integer.BYTES);
+        SubmissionQueue sq = new SubmissionQueue(head, tail, 1, 2, null, sqes, sqes.capacity(), 0, -1);
+
+        sq.addTimeout(0, 1);
+        sq.addLinkTimeout(0, 2);
+
+        int off = 8; // offsetof(struct io_uring_sqe, off)
+        assertThat(sqes.getLong(off)).isOne();
+        assertThat(sqes.getLong(SubmissionQueue.SQE_SIZE + off)).isZero();
+    }
+
+    @Test
+    public void timedWaitDoesNotConsumeAnSqeOrPostACqe() {
+        RingBuffer ring = Native.createRingBuffer(2, Native.IORING_SETUP_R_DISABLED);
+        try {
+            ring.enable();
+            SubmissionQueue sq = ring.ioUringSubmissionQueue();
+            CompletionQueue cq = ring.ioUringCompletionQueue();
+            assertThat(sq.submitAndGet(1, 1)).isZero();
+            assertThat(cq.count()).isZero();
+
+            sq.addNop((byte) 0, 1);
+            sq.addNop((byte) 0, 2);
+            assertThat(sq.remaining()).isZero();
+            assertThat(sq.submitAndGet(2, 0)).isEqualTo(2);
+            assertThat(sq.count()).isZero();
+            assertThat(cq.count()).isEqualTo(2);
+        } finally {
+            ring.close();
+        }
+    }
+
+    @Test
+    public void timedWaitFinishesPartialSubmissions() {
+        // Without SUBMIT_ALL each invalid opcode can stop submission at that entry.
+        RingBuffer ring = Native.createRingBuffer(4, Native.IORING_SETUP_R_DISABLED);
+        try {
+            ring.enable();
+            SubmissionQueue sq = ring.ioUringSubmissionQueue();
+            for (int i = 0; i < 2; ++i) {
+                sq.enqueueSqe((byte) -1, (byte) 0, (short) 0, -1, 0, 0, 0, 0, i, (short) 0, (short) 0, 0, 0);
+            }
+            sq.addNop((byte) 0, 2);
+            assertThat(sq.submitAndGet(1, 0)).isEqualTo(3);
+            assertThat(sq.count()).isZero();
+            assertThat(ring.ioUringCompletionQueue().count()).isEqualTo(3);
+        } finally {
+            ring.close();
+        }
+    }
+
+    @Test
+    public void timedWaitCanSubmitWithoutACompletion() throws Exception {
+        RingBuffer ring = Native.createRingBuffer(2, Native.IORING_SETUP_R_DISABLED);
+        FileDescriptor fd = Native.newBlockingEventFd();
+        try {
+            ring.enable();
+            SubmissionQueue sq = ring.ioUringSubmissionQueue();
+            CompletionQueue cq = ring.ioUringCompletionQueue();
+            sq.enqueueSqe(Native.IORING_OP_POLL_ADD, (byte) 0, (short) 0, fd.intValue(), 0, 0, 0,
+                    Native.POLLIN, 42, (short) 0, (short) 0, 0, 0);
+            assertThat(sq.submitAndGet(1, 1)).isOne();
+            assertThat(sq.count()).isZero();
+            assertThat(cq.count()).isZero();
+
+            Native.eventFdWrite(fd.intValue(), 1);
+            assertThat(sq.submitAndGet()).isZero();
+            assertThat(cq.count()).isOne();
+            cq.process((res, flags, userData, extra) -> {
+                assertThat(userData).isEqualTo(42);
+                assertThat(res & Native.POLLIN).isNotZero();
+                return true;
+            });
+        } finally {
+            ring.close();
+            fd.close();
+        }
     }
 
     @Test

@@ -105,6 +105,10 @@ public final class IoUring {
                             // This should only happen on kernels < 5.4 which we don't support anyway.
                             throw new UnsupportedOperationException("IORING_FEAT_SUBMIT_STABLE not supported!");
                         }
+                        if ((ringBuffer.features() & Native.IORING_FEAT_EXT_ARG) == 0) {
+                            // Added in Linux 5.11 along with IORING_OP_SHUTDOWN, which we also require.
+                            throw new UnsupportedOperationException("IORING_FEAT_EXT_ARG not supported!");
+                        }
                         // IOV_MAX should be 1024 and an IOV is 16 bytes which means that by default we reserve around
                         // 160kb.
                         numElementsIoVec = SystemPropertyUtil.getInt(

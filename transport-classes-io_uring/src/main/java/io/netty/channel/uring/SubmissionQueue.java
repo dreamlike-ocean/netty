@@ -215,7 +215,7 @@ final class SubmissionQueue {
     long addLinkTimeout(long timeoutMemoryAddress, long extraData) {
         // Mimic what liburing does:
         // https://github.com/axboe/liburing/blob/liburing-2.8/src/include/liburing.h#L687
-        return enqueueSqe(Native.IORING_OP_LINK_TIMEOUT, (byte) 0, (short) 0, -1, 1, timeoutMemoryAddress, 1,
+        return enqueueSqe(Native.IORING_OP_LINK_TIMEOUT, (byte) 0, (short) 0, -1, 0, timeoutMemoryAddress, 1,
                 0, extraData, (short) 0, (short) 0, 0, 0);
     }
 
@@ -250,6 +250,36 @@ final class SubmissionQueue {
      */
     int submitAndGet() {
         return submitAndGet0(1);
+    }
+
+    /**
+     * Submit entries and wait up to {@code timeoutNanos} nanoseconds for {@code minComplete} completions.
+     * Returns the number of entries submitted, even if the wait timed out without a completion.
+     */
+    int submitAndGet(int minComplete, long timeoutNanos) {
+        checkClosed();
+        int toSubmit = tail - head;
+        if (toSubmit > 0) {
+            INT_HANDLE.setRelease(kTail, 0, tail);
+        }
+        int flags = enterFlags | Native.IORING_ENTER_GETEVENTS;
+        traceEnter(toSubmit, minComplete, flags);
+        int ret = Native.ioUringEnterWithTimeout(enterRingFd, toSubmit, minComplete, flags, timeoutNanos);
+        if (toSubmit > 0) {
+            head = (int) INT_HANDLE.getVolatile(kHead, 0);
+        }
+        if (ret < 0) {
+            throw new UncheckedIOException(Errors.newIOException("io_uring_enter", ret));
+        }
+        // Only wait once. Finish partial submissions before the caller reuses the iovecs.
+        while (ret < toSubmit) {
+            int submitted = submitAndGetNow();
+            if (submitted == 0) {
+                throw new IllegalStateException("No submissions were accepted");
+            }
+            ret += submitted;
+        }
+        return ret;
     }
 
     /**
@@ -313,11 +343,15 @@ final class SubmissionQueue {
         }
     }
 
-    private int ioUringEnter0(int toSubmit, int minComplete, int f) {
+    private void traceEnter(int toSubmit, int minComplete, int f) {
         if (logger.isTraceEnabled()) {
             logger.trace("io_uring_enter(ring={}, enterRing={}, toSubmit={}, minComplete={}, flags={}): {}",
                     ringFd, enterRingFd, toSubmit, minComplete, f, toString());
         }
+    }
+
+    private int ioUringEnter0(int toSubmit, int minComplete, int f) {
+        traceEnter(toSubmit, minComplete, f);
         return Native.ioUringEnter(enterRingFd, toSubmit, minComplete, f);
     }
 

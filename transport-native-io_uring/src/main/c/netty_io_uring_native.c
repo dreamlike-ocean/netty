@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -191,12 +192,56 @@ static jint netty_io_uring_enter(JNIEnv *env, jclass class1, jint ring_fd, jint 
     int result;
     int err;
     do {
-        result = sys_io_uring_enter(ring_fd, to_submit, min_complete, flags, NULL);
+        result = sys_io_uring_enter(ring_fd, to_submit, min_complete, flags, NULL, _NSIG / 8);
         if (result >= 0) {
             return result;
         }
     } while ((err = errno) == EINTR);
     return -err;
+}
+
+static jint netty_io_uring_enter_with_timeout(JNIEnv *env, jclass clazz, jint ring_fd, jint to_submit,
+                                              jint min_complete, jint flags, jlong timeout_ns) {
+    struct timespec start, now;
+    if (timeout_ns > 0 && clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        return -errno;
+    }
+
+    // __kernel_timespec uses two signed 64-bit fields, even with older libc headers.
+    __s64 ts[2];
+    struct io_uring_getevents_arg arg = {
+        .sigmask_sz = _NSIG / 8,
+        .ts = (__u64) (uintptr_t) ts
+    };
+    jlong remaining_ns = timeout_ns;
+    for (;;) {
+        ts[0] = remaining_ns / 1000000000;
+        ts[1] = remaining_ns % 1000000000;
+        int result = sys_io_uring_enter(ring_fd, to_submit, min_complete, flags | IORING_ENTER_EXT_ARG,
+                                        &arg, sizeof(arg));
+        if (result >= 0) {
+            return result;
+        }
+        if (errno != EINTR) {
+            // A pure wait can time out without posting a CQE.
+            return errno == ETIME ? 0 : -errno;
+        }
+
+        // A successful submission can be reported even if the wait was interrupted. Retry only on EINTR.
+        if (timeout_ns <= 0) {
+            break;
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            return -errno;
+        }
+        uint64_t elapsed_ns = netty_unix_util_timespec_elapsed_ns(&start, &now);
+        if (elapsed_ns >= (uint64_t) timeout_ns) {
+            break;
+        }
+        remaining_ns = timeout_ns - (jlong) elapsed_ns;
+    }
+    // SubmissionQueue flushes any unsubmitted entries without waiting again.
+    return 0;
 }
 
 static jstring netty_io_uring_kernel_version(JNIEnv* env, jclass clazz) {
@@ -932,6 +977,7 @@ static const JNINativeMethod method_table[] = {
     {"ioUringExit", "(JIJIJIII)V", (void *) netty_io_uring_ring_buffer_exit},
     {"createFile", "(Ljava/lang/String;)I", (void *) netty_create_file},
     {"ioUringEnter", "(IIII)I", (void *) netty_io_uring_enter},
+    {"ioUringEnterWithTimeout", "(IIIIJ)I", (void *) netty_io_uring_enter_with_timeout},
     {"blockingEventFd", "()I", (void *) netty_epoll_native_blocking_event_fd},
     {"eventFdWrite", "(IJ)V", (void *) netty_io_uring_eventFdWrite },
     {"close", "(I)I", (void *) netty_io_uring_close },
