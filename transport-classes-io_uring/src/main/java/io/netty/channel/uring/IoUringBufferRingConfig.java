@@ -31,6 +31,7 @@ public final class IoUringBufferRingConfig {
     private final int batchSize;
     private final int maxUnreleasedBuffers;
     private final boolean incremental;
+    private final int minLeft;
     private final IoUringBufferRingAllocator allocator;
     private final boolean batchAllocation;
 
@@ -67,11 +68,12 @@ public final class IoUringBufferRingConfig {
     @Deprecated
     public IoUringBufferRingConfig(short bgId, short bufferRingSize, int batchSize, int maxUnreleasedBuffers,
                                    boolean incremental, IoUringBufferRingAllocator allocator) {
-        this(bgId, bufferRingSize, batchSize, maxUnreleasedBuffers, incremental, allocator, false);
+        this(bgId, bufferRingSize, batchSize, maxUnreleasedBuffers, incremental, 0, allocator, false);
     }
 
     private IoUringBufferRingConfig(short bgId, short bufferRingSize, int batchSize, int maxUnreleasedBuffers,
-                                   boolean incremental, IoUringBufferRingAllocator allocator, boolean batchAllocation) {
+                                   boolean incremental, int minLeft, IoUringBufferRingAllocator allocator,
+                                   boolean batchAllocation) {
         this.bgId = (short) ObjectUtil.checkPositiveOrZero(bgId, "bgId");
         this.bufferRingSize = checkBufferRingSize(bufferRingSize);
         this.batchSize = MathUtil.findNextPositivePowerOfTwo(
@@ -81,7 +83,16 @@ public final class IoUringBufferRingConfig {
         if (incremental && !IoUring.isRegisterBufferRingIncSupported()) {
             throw new IllegalArgumentException("Incremental buffer ring is not supported");
         }
+        if (minLeft != 0) {
+            if (!incremental) {
+                throw new IllegalArgumentException("minLeft requires an incremental buffer ring");
+            }
+            if (!IoUring.isRegisterBufferRingMinLeftSupported()) {
+                throw new IllegalArgumentException("minLeft is not supported by this kernel");
+            }
+        }
         this.incremental = incremental;
+        this.minLeft = minLeft;
         this.allocator = ObjectUtil.checkNotNull(allocator, "allocator");
         this.batchAllocation = batchAllocation;
     }
@@ -154,6 +165,14 @@ public final class IoUringBufferRingConfig {
         return incremental;
     }
 
+    /**
+     * Returns the minimum number of bytes that must remain to reuse an incremental buffer,
+     * or {@code 0} for the kernel default.
+     */
+    public int minLeft() {
+        return minLeft;
+    }
+
     private static short checkBufferRingSize(short bufferRingSize) {
         if (bufferRingSize < 1) {
             throw new IllegalArgumentException("bufferRingSize: " + bufferRingSize + " (expected: > 0)");
@@ -189,6 +208,7 @@ public final class IoUringBufferRingConfig {
         private short bufferRingSize = -1;
         private int batchSize = -1;
         private boolean incremental = IoUring.isRegisterBufferRingIncSupported();
+        private int minLeft;
         private IoUringBufferRingAllocator allocator;
         private boolean batchAllocation;
 
@@ -262,13 +282,44 @@ public final class IoUringBufferRingConfig {
         }
 
         /**
+         * Set the minimum number of bytes that must remain after a read for the kernel to reuse the buffer.
+         * A smaller remainder is discarded. The default of {@code 0} lets the kernel reuse even a single byte.
+         * A positive value requires {@link #incremental(boolean) incremental consumption} and
+         * {@link IoUring#isRegisterBufferRingMinLeftSupported() kernel support}.
+         * <p>
+         * The threshold applies to all channels sharing this ring. It does not change the size of newly
+         * allocated buffers. For UDP, see {@link #minLeftForDatagram(int)}.
+         *
+         * @param minLeft minimum remaining capacity in bytes, or {@code 0} for the kernel default.
+         * @return this builder.
+         */
+        public Builder minLeft(int minLeft) {
+            this.minLeft = ObjectUtil.checkPositiveOrZero(minLeft, "minLeft");
+            return this;
+        }
+
+        /**
+         * Set {@link #minLeft(int)} to fit a UDP datagram and the metadata reserved by multishot recvmsg
+         * for either IPv4 or IPv6. The allocator must also provide at least this many writable bytes per buffer.
+         *
+         * @param maxPayloadSize the largest UDP payload in bytes expected on this ring.
+         * @return this builder.
+         */
+        public Builder minLeftForDatagram(int maxPayloadSize) {
+            // The same group can serve IPv4 and IPv6 sockets. Reserve the larger sender address.
+            int overhead = IoUring.isRecvMultishotEnabled() ? MsgHdrMemory.recvmsgMultishotOverhead(true) : 0;
+            ObjectUtil.checkInRange(maxPayloadSize, 1, Integer.MAX_VALUE - overhead, "maxPayloadSize");
+            return minLeft(overhead + maxPayloadSize);
+        }
+
+        /**
          * Create a new {@link IoUringBufferRingConfig}.
          *
          * @return a new config.
          */
         public IoUringBufferRingConfig build() {
-            return new IoUringBufferRingConfig(
-                    bgId, bufferRingSize, batchSize, Integer.MAX_VALUE, incremental, allocator, batchAllocation);
+            return new IoUringBufferRingConfig(bgId, bufferRingSize, batchSize, Integer.MAX_VALUE,
+                    incremental, minLeft, allocator, batchAllocation);
         }
     }
 }

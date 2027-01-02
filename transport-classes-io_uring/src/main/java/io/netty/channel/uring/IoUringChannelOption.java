@@ -48,6 +48,12 @@ public final class IoUringChannelOption<T> extends UnixChannelOption<T> {
      * If it is set to {@code -1}, no buffer ring will be used. Be aware that you can only change the group
      * before the channel is registered.
      * <p>
+     * UDP uses the ring when {@link #MAX_DATAGRAM_PAYLOAD_SIZE} is zero. Size every buffer for the
+     * largest expected datagram plus the multishot recvmsg metadata.
+     * For an incremental ring, use {@link IoUringBufferRingConfig.Builder#minLeftForDatagram(int)} to
+     * reserve the same space for subsequent receives. If the threshold is unset or cannot accommodate
+     * the metadata and at least one payload byte, the channel falls back to ordinary recvmsg.
+     * <p>
      * Check
      * <a href="https://man7.org/linux/man-pages/man3/io_uring_setup_buf_ring.3.html"> man io_uring_setup_buf_ring</a>
      * and this <a href="https://lwn.net/Articles/815491/">LWN article</a> for more details.

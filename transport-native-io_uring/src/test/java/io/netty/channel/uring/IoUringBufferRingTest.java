@@ -36,6 +36,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -44,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -60,7 +63,7 @@ public class IoUringBufferRingTest {
         RingBuffer ringBuffer = Native.createRingBuffer(8, 15, 0);
         try {
             int ringFd = ringBuffer.fd();
-            long ioUringBufRingAddr = Native.ioUringRegisterBufRing(ringFd, 4, (short) 1, 0);
+            long ioUringBufRingAddr = Native.ioUringRegisterBufRing(ringFd, 4, (short) 1, 0, 0);
             assumeTrue(
                     ioUringBufRingAddr > 0,
                     "ioUringSetupBufRing result must great than 0, but now result is " + ioUringBufRingAddr);
@@ -176,24 +179,90 @@ public class IoUringBufferRingTest {
         group.shutdownGracefully();
     }
 
+    private static IoUringBufferRingConfig.Builder datagramRing(boolean incremental, int bufferSize) {
+        return IoUringBufferRingConfig.builder()
+                .bufferGroupId((short) 1)
+                .bufferRingSize((short) 16)
+                .batchSize(8)
+                .incremental(incremental)
+                .allocator(new IoUringFixedBufferRingAllocator(bufferSize));
+    }
+
+    @Test
+    public void testBufferRingMinLeft() {
+        assertEquals(0, datagramRing(false, 1024).build().minLeft());
+        assertThrows(IllegalArgumentException.class, () -> datagramRing(true, 1024).minLeft(-1));
+        assertThrows(IllegalArgumentException.class, () -> datagramRing(false, 1024).minLeft(1).build());
+        assertThrows(IllegalArgumentException.class, () -> datagramRing(true, 1024).minLeftForDatagram(0));
+        if (!IoUring.isRegisterBufferRingMinLeftSupported()) {
+            assertThrows(IllegalArgumentException.class, () -> datagramRing(true, 1024).minLeft(64).build());
+            return;
+        }
+        assertTrue(IoUring.isRegisterBufferRingIncSupported());
+        assertEquals(0, datagramRing(true, 1024).build().minLeft());
+        assertEquals(64, datagramRing(true, 1024).minLeft(64).build().minLeft());
+        int overhead = IoUring.isRecvMultishotEnabled() ?
+                Native.SIZEOF_IO_URING_RECVMSG_OUT + Native.SIZEOF_SOCKADDR_IN6 : 0;
+        assertEquals(64 + overhead, datagramRing(true, 1024).minLeftForDatagram(64).build().minLeft());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     public void testDatagramProviderBufferRead(boolean incremental) throws InterruptedException {
+        IoUringBufferRingConfig.Builder builder = datagramRing(incremental, 1024);
         if (incremental) {
-            assumeTrue(IoUring.isRegisterBufferRingIncSupported());
+            assumeTrue(IoUring.isRegisterBufferRingMinLeftSupported());
+            builder.minLeftForDatagram(64);
         }
+        assertDatagrams(builder.build(), "netty", "", "io_uring", "provider-buffer");
+    }
+
+    @Test
+    public void testDatagramIncrementalRingWithoutMinLeftFallsBack() throws InterruptedException {
+        assumeTrue(IoUring.isRegisterBufferRingIncSupported());
+        // A datagram larger than a whole ring entry can only arrive intact via ordinary recvmsg.
+        assertDatagrams(datagramRing(true, 64).build(), asciiString(128));
+    }
+
+    @Test
+    public void testDatagramIncrementalRingMinLeft() throws InterruptedException {
+        assumeTrue(IoUring.isRegisterBufferRingMinLeftSupported());
+        final int payloadSize = 64;
+        final int recordSize = IoUring.isRecvMultishotEnabled() ?
+                payloadSize + Native.SIZEOF_IO_URING_RECVMSG_OUT + Native.SIZEOF_SOCKADDR_IN6 : payloadSize;
+        final int bufferSize = 2 * recordSize;
+        final List<Integer> attempted = new ArrayList<>();
+        IoUringBufferRingConfig ring = datagramRing(true, bufferSize)
+                .minLeftForDatagram(payloadSize)
+                .allocator(new IoUringBufferRingAllocator() {
+                    @Override
+                    public ByteBuf allocate() {
+                        return Unpooled.directBuffer(bufferSize);
+                    }
+
+                    @Override
+                    public void lastBytesRead(int capacity, int actual) {
+                        attempted.add(capacity);
+                    }
+                }).build();
+
+        // The second receive fits at the threshold. After the second and fourth receives, the kernel
+        // must retire the buffer even though it still has writable bytes.
+        String full = asciiString(payloadSize);
+        assertDatagrams(ring, full, asciiString(60), full, "a", full);
+        assertEquals(5, attempted.size());
+        for (int i = 0; i < attempted.size(); i += 2) {
+            assertEquals(bufferSize, attempted.get(i).intValue());
+        }
+        assertTrue(attempted.get(1) >= ring.minLeft() && attempted.get(1) < bufferSize);
+        assertEquals(attempted.get(1), attempted.get(3));
+    }
+
+    private void assertDatagrams(IoUringBufferRingConfig bufferRingConfig, String... messages)
+            throws InterruptedException {
         final BlockingQueue<DatagramPacket> packets = new LinkedBlockingQueue<>();
         final BlockingQueue<Throwable> exceptions = new LinkedBlockingQueue<>();
         IoUringIoHandlerConfig ioUringIoHandlerConfiguration = new IoUringIoHandlerConfig();
-        IoUringBufferRingConfig bufferRingConfig =
-                IoUringBufferRingConfig.builder()
-                        .bufferGroupId((short) 1)
-                        .bufferRingSize((short) 16)
-                        .batchSize(8)
-                        .incremental(incremental)
-                        .allocator(new IoUringFixedBufferRingAllocator(1024))
-                        .batchAllocation(false)
-                        .build();
         ioUringIoHandlerConfiguration.setBufferRingConfig(bufferRingConfig);
 
         MultiThreadIoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1,
@@ -229,10 +298,9 @@ public class IoUringBufferRingTest {
                     .syncUninterruptibly().channel();
 
             InetSocketAddress recipient = (InetSocketAddress) serverChannel.localAddress();
-            sendAndRecvDatagram(clientChannel, recipient, "netty", packets, exceptions);
-            sendAndRecvDatagram(clientChannel, recipient, "", packets, exceptions);
-            sendAndRecvDatagram(clientChannel, recipient, "io_uring", packets, exceptions);
-            sendAndRecvDatagram(clientChannel, recipient, "provider-buffer", packets, exceptions);
+            for (String message : messages) {
+                sendAndRecvDatagram(clientChannel, recipient, message, packets, exceptions);
+            }
         } finally {
             if (serverChannel != null) {
                 serverChannel.close().syncUninterruptibly();
@@ -249,16 +317,14 @@ public class IoUringBufferRingTest {
     }
 
     @Test
-    public void testDatagramProviderBufferReadFailsIfMultishotMetadataDoesNotFit() throws InterruptedException {
+    public void testDatagramFallsBackIfMultishotMetadataDoesNotFit() throws InterruptedException {
         assumeTrue(IoUring.isRecvMultishotEnabled());
-        assumeTrue(IoUring.isRegisterBufferRingIncSupported());
         assertDatagramProviderBufferReadFailure(Integer.BYTES * 4 - 1, "netty", "too small");
     }
 
     @Test
     public void testDatagramProviderBufferReadDeliversTruncatedMultishotPayload() throws InterruptedException {
         assumeTrue(IoUring.isRecvMultishotEnabled());
-        assumeTrue(IoUring.isRegisterBufferRingIncSupported());
         assertDatagramProviderBufferReadTruncated(64, asciiString(128));
     }
 
@@ -266,21 +332,15 @@ public class IoUringBufferRingTest {
     @ValueSource(booleans = {true, false})
     public void testDatagramProviderBufferReadSwitchesToRecvmsgBatching(boolean incremental)
             throws InterruptedException {
+        IoUringBufferRingConfig.Builder builder = datagramRing(incremental, 96);
         if (incremental) {
-            assumeTrue(IoUring.isRegisterBufferRingIncSupported());
+            assumeTrue(IoUring.isRegisterBufferRingMinLeftSupported());
+            builder.minLeftForDatagram(32);
         }
         final BlockingQueue<DatagramPacket> packets = new LinkedBlockingQueue<>();
         final BlockingQueue<Throwable> exceptions = new LinkedBlockingQueue<>();
         IoUringIoHandlerConfig ioUringIoHandlerConfiguration = new IoUringIoHandlerConfig();
-        IoUringBufferRingConfig bufferRingConfig =
-                IoUringBufferRingConfig.builder()
-                        .bufferGroupId((short) 1)
-                        .bufferRingSize((short) 16)
-                        .batchSize(8)
-                        .incremental(incremental)
-                        .allocator(new IoUringFixedBufferRingAllocator(96))
-                        .batchAllocation(false)
-                        .build();
+        IoUringBufferRingConfig bufferRingConfig = builder.build();
         ioUringIoHandlerConfiguration.setBufferRingConfig(bufferRingConfig);
 
         MultiThreadIoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1,
@@ -356,15 +416,7 @@ public class IoUringBufferRingTest {
         final BlockingQueue<DatagramPacket> packets = new LinkedBlockingQueue<>();
         final BlockingQueue<Throwable> exceptions = new LinkedBlockingQueue<>();
         IoUringIoHandlerConfig ioUringIoHandlerConfiguration = new IoUringIoHandlerConfig();
-        IoUringBufferRingConfig bufferRingConfig =
-                IoUringBufferRingConfig.builder()
-                        .bufferGroupId((short) 1)
-                        .bufferRingSize((short) 16)
-                        .batchSize(8)
-                        .incremental(true)
-                        .allocator(new IoUringFixedBufferRingAllocator(bufferSize))
-                        .batchAllocation(false)
-                        .build();
+        IoUringBufferRingConfig bufferRingConfig = datagramRing(false, bufferSize).build();
         ioUringIoHandlerConfiguration.setBufferRingConfig(bufferRingConfig);
 
         MultiThreadIoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1,
@@ -407,28 +459,27 @@ public class IoUringBufferRingTest {
             clientChannel.writeAndFlush(new DatagramPacket(writeBuffer.retainedDuplicate(), recipient))
                     .syncUninterruptibly();
 
-            if (expectedMessagePart == null) {
-                DatagramPacket packet = packets.poll(10, TimeUnit.SECONDS);
-                Throwable cause = exceptions.poll();
-                if (cause != null) {
-                    throw new AssertionError(cause);
-                }
-                assertNotNull(packet);
-                try {
-                    int readableBytes = packet.content().readableBytes();
-                    assertTrue(readableBytes > 0);
-                    assertTrue(readableBytes < expected.readableBytes());
-                    expected.writerIndex(readableBytes);
-                    assertTrue(ByteBufUtil.equals(expected, packet.content()));
-                } finally {
-                    packet.release();
-                }
-            } else {
+            if (expectedMessagePart != null) {
+                // EFAULT leaves the datagram queued. The next receive must use ordinary recvmsg.
                 Throwable cause = exceptions.poll(10, TimeUnit.SECONDS);
                 assertNotNull(cause);
                 assertTrue(cause instanceof IllegalStateException, cause.toString());
                 assertTrue(cause.getMessage().contains(expectedMessagePart), cause.getMessage());
-                assertTrue(packets.isEmpty());
+            }
+            DatagramPacket packet = packets.poll(10, TimeUnit.SECONDS);
+            assertNotNull(packet);
+            try {
+                assertTrue(exceptions.isEmpty(), exceptions.toString());
+                assertEquals(0, packet.content().readerIndex());
+                if (expectedMessagePart == null) {
+                    int readableBytes = packet.content().readableBytes();
+                    assertTrue(readableBytes > 0);
+                    assertTrue(readableBytes < expected.readableBytes());
+                    expected.writerIndex(readableBytes);
+                }
+                assertTrue(ByteBufUtil.equals(expected, packet.content()));
+            } finally {
+                packet.release();
             }
         } finally {
             writeBuffer.release();
@@ -554,6 +605,8 @@ public class IoUringBufferRingTest {
             }
             assertNotNull(packet);
             try {
+                // Codecs using absolute offsets expect the datagram payload to start at index zero.
+                assertEquals(0, packet.content().readerIndex());
                 assertEquals(expected.readableBytes(), packet.content().readableBytes());
                 assertTrue(ByteBufUtil.equals(expected, packet.content()));
             } finally {

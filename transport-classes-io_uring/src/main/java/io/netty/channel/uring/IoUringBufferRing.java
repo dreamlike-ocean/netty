@@ -40,6 +40,7 @@ final class IoUringBufferRing {
     private final IoUringBufferRingExhaustedEvent exhaustedEvent;
     private final RingConsumer ringConsumer;
     private final boolean incremental;
+    private final int minLeft;
     private final int batchSize;
     private boolean corrupted;
     private boolean closed;
@@ -48,23 +49,22 @@ final class IoUringBufferRing {
     private boolean needExpand;
     private short lastGeneratedBid;
 
-    IoUringBufferRing(int ringFd, ByteBuffer ioUringBufRing,
-                      short entries, int batchSize, short bufferGroupId, boolean incremental,
-                      IoUringBufferRingAllocator allocator, boolean batchAllocation) {
+    IoUringBufferRing(int ringFd, ByteBuffer ioUringBufRing, IoUringBufferRingConfig config) {
+        this.entries = config.bufferRingSize();
+        this.batchSize = config.batchSize();
         assert entries % 2 == 0;
         assert batchSize % 2 == 0;
-        this.batchSize = batchSize;
         this.ioUringBufRing = ioUringBufRing;
         this.tailFieldPosition = Native.IO_URING_BUFFER_RING_TAIL;
-        this.entries = entries;
         this.mask = (short) (entries - 1);
-        this.bufferGroupId = bufferGroupId;
+        this.bufferGroupId = config.bufferGroupId();
         this.ringFd = ringFd;
         this.buffers = new ByteBuf[entries];
-        this.incremental = incremental;
-        this.allocator = allocator;
-        this.batchAllocation = batchAllocation;
-        this.ringConsumer  = new RingConsumer();
+        this.incremental = config.isIncremental();
+        this.minLeft = config.minLeft();
+        this.allocator = config.allocator();
+        this.batchAllocation = config.isBatchAllocation();
+        this.ringConsumer = new RingConsumer();
         this.exhaustedEvent = new IoUringBufferRingExhaustedEvent(bufferGroupId);
     }
 
@@ -74,6 +74,10 @@ final class IoUringBufferRing {
 
     boolean isIncremental() {
         return incremental;
+    }
+
+    int minLeft() {
+        return minLeft;
     }
 
     void initialize() {

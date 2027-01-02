@@ -48,6 +48,7 @@ public final class IoUring {
     private static final boolean IORING_SETUP_NO_SQARRAY_SUPPORTED;
     private static final boolean IORING_REGISTER_BUFFER_RING_SUPPORTED;
     private static final boolean IORING_REGISTER_BUFFER_RING_INC_SUPPORTED;
+    private static final boolean IORING_REGISTER_BUFFER_RING_MIN_LEFT_SUPPORTED;
     private static final boolean IORING_ENTER_NO_IOWAIT_SUPPORTED;
     private static final boolean IORING_ACCEPT_MULTISHOT_ENABLED;
     private static final boolean IORING_RECV_MULTISHOT_ENABLED;
@@ -83,6 +84,7 @@ public final class IoUring {
         boolean noSqarraySupported = false;
         boolean registerBufferRingSupported = false;
         boolean registerBufferRingIncSupported = false;
+        boolean registerBufferRingMinLeftSupported = false;
         boolean enterNoIoWaitSupported = false;
         int numElementsIoVec = 10;
         int pendingOpsInitialCapacity;
@@ -131,9 +133,12 @@ public final class IoUring {
                         deferTaskrunSupported = Native.ioUringSetupSupportsFlags(
                                 Native.IORING_SETUP_SINGLE_ISSUER | Native.IORING_SETUP_DEFER_TASKRUN);
                         noSqarraySupported = Native.ioUringSetupSupportsFlags(Native.IORING_SETUP_NO_SQARRAY);
-                        registerBufferRingSupported = Native.isRegisterBufferRingSupported(ringBuffer.fd(), 0);
+                        registerBufferRingSupported = Native.isRegisterBufferRingSupported(ringBuffer.fd(), 0, 0);
                         registerBufferRingIncSupported = Native.isRegisterBufferRingSupported(ringBuffer.fd(),
-                                Native.IOU_PBUF_RING_INC);
+                                Native.IOU_PBUF_RING_INC, 0);
+                        // Older kernels require the reserved bytes occupied by min_left to be zero.
+                        registerBufferRingMinLeftSupported = registerBufferRingIncSupported &&
+                                Native.isRegisterBufferRingSupported(ringBuffer.fd(), Native.IOU_PBUF_RING_INC, 2);
                     } finally {
                         if (ringBuffer != null) {
                             try {
@@ -170,6 +175,7 @@ public final class IoUring {
         IORING_SETUP_NO_SQARRAY_SUPPORTED = noSqarraySupported;
         IORING_REGISTER_BUFFER_RING_SUPPORTED = registerBufferRingSupported;
         IORING_REGISTER_BUFFER_RING_INC_SUPPORTED = registerBufferRingIncSupported;
+        IORING_REGISTER_BUFFER_RING_MIN_LEFT_SUPPORTED = registerBufferRingMinLeftSupported;
         IORING_ENTER_NO_IOWAIT_SUPPORTED = enterNoIoWaitSupported;
 
         IORING_ACCEPT_MULTISHOT_ENABLED = IORING_ACCEPT_MULTISHOT_SUPPORTED && SystemPropertyUtil.getBoolean(
@@ -342,6 +348,15 @@ public final class IoUring {
         return IORING_REGISTER_BUFFER_RING_INC_SUPPORTED;
     }
 
+    /**
+     * Returns whether incremental buffer rings support a minimum number of remaining bytes for reuse.
+     *
+     * @see IoUringBufferRingConfig.Builder#minLeft(int)
+     */
+    public static boolean isRegisterBufferRingMinLeftSupported() {
+        return IORING_REGISTER_BUFFER_RING_MIN_LEFT_SUPPORTED;
+    }
+
     static boolean isIoringEnterNoIoWaitSupported() {
         return IORING_ENTER_NO_IOWAIT_SUPPORTED;
     }
@@ -435,6 +450,7 @@ public final class IoUring {
                 + ", SETUP_NO_SQARRAY_SUPPORTED=" + IORING_SETUP_NO_SQARRAY_SUPPORTED
                 + ", REGISTER_BUFFER_RING_SUPPORTED=" + IORING_REGISTER_BUFFER_RING_SUPPORTED
                 + ", REGISTER_BUFFER_RING_INC_SUPPORTED=" + IORING_REGISTER_BUFFER_RING_INC_SUPPORTED
+                + ", REGISTER_BUFFER_RING_MIN_LEFT_SUPPORTED=" + IORING_REGISTER_BUFFER_RING_MIN_LEFT_SUPPORTED
                 + ", SEND_ZC_SUPPORTED=" + IORING_SEND_ZC_SUPPORTED
                 + ", SENDMSG_ZC_SUPPORTED=" + IORING_SENDMSG_ZC_SUPPORTED
                 + ", ENTER_NO_IOWAIT_SUPPORTED=" + IORING_ENTER_NO_IOWAIT_SUPPORTED;

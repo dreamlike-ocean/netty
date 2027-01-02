@@ -335,11 +335,7 @@ public final class IoUringDatagramChannel extends AbstractIoUringChannel impleme
         registerPromise.addListener(f -> {
             if (f.isSuccess()) {
                 try {
-                    short bgid = config.getBufferGroupId();
-                    if (bgid >= 0) {
-                        final IoUringIoHandler ioUringIoHandler = registration().attachment();
-                        bufferRing = ioUringIoHandler.findBufferRing(bgid);
-                    }
+                    bufferRing = datagramBufferRing(config.getBufferGroupId());
                 } finally {
                     promise.setSuccess();
                 }
@@ -349,6 +345,26 @@ public final class IoUringDatagramChannel extends AbstractIoUringChannel impleme
         });
 
         super.doRegister(registerPromise);
+    }
+
+    private IoUringBufferRing datagramBufferRing(short bgid) {
+        if (bgid < 0) {
+            return null;
+        }
+        IoUringIoHandler handler = registration().attachment();
+        IoUringBufferRing ring = handler.findBufferRing(bgid);
+        if (ring.isIncremental()) {
+            // The kernel can reuse the tail before we see the previous CQE. It must have room for
+            // the metadata and at least one payload byte.
+            int overhead = IoUring.isRecvMultishotEnabled() ?
+                    MsgHdrMemory.recvmsgMultishotOverhead(socket.isIpv6()) : 0;
+            if (ring.minLeft() <= overhead) {
+                logger.debug("{} Falling back to recvmsg for incremental buffer ring {} with minLeft={}",
+                        this, bgid, ring.minLeft());
+                return null;
+            }
+        }
+        return ring;
     }
 
     @Override
@@ -549,6 +565,8 @@ public final class IoUringDatagramChannel extends AbstractIoUringChannel impleme
                         return;
                     }
                     if (multishot && res == Native.ERRNO_EFAULT_NEGATIVE) {
+                        // The kernel did not consume this buffer. Rearming on the same ring would fail again.
+                        bufferRing = null;
                         throw new IllegalStateException(
                                 "io_uring recvmsg multishot selected a provider buffer that is too small. " +
                                         "Increase the buffer ring chunk size.");

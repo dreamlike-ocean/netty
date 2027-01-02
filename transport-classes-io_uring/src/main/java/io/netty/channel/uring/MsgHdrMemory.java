@@ -129,6 +129,11 @@ final class MsgHdrMemory {
         MsgHdr.set(msgHdrMemory, socketAddrMemory, addressLength, 0, 0, 0, 0);
     }
 
+    static int recvmsgMultishotOverhead(boolean ipv6) {
+        // setRecvmsgMultishotProviderBuffer reserves the sender address and no control messages.
+        return Native.SIZEOF_IO_URING_RECVMSG_OUT + (ipv6 ? Native.SIZEOF_SOCKADDR_IN6 : Native.SIZEOF_SOCKADDR_IN);
+    }
+
     void set(long iovArray, int length) {
         MsgHdr.set(msgHdrMemory, iovArray, length);
     }
@@ -221,9 +226,10 @@ final class MsgHdrMemory {
             }
             payloadLength = Math.min(payloadLength, availablePayloadLength);
         }
-        buffer.readerIndex(readerIndex + payloadOffset);
-        buffer.writerIndex(buffer.readerIndex() + payloadLength);
-        return new DatagramPacket(buffer, channel.localAddress(), sender);
+        // Codecs such as DNS use absolute offsets from the start of the datagram. Transfer the ring
+        // slice's reference to the packet and keep the recvmsg metadata outside the payload view.
+        ByteBuf payload = buffer.slice(readerIndex + payloadOffset, payloadLength);
+        return new DatagramPacket(payload, channel.localAddress(), sender);
     }
 
     private int msgNameLength() {
